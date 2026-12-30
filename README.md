@@ -26,12 +26,12 @@ Corre en **un solo proceso** con disco persistente: no sirve en Vercel ni en var
 
 | Área | Incluye |
 |---|---|
-| Leads | Alta manual, API, CSV y WhatsApp; deduplicación, reglas y rotación, tablero, historial, motivos de pérdida |
+| Leads | Alta manual, API, CSV y WhatsApp; deduplicación, calificación, reglas y rotación, necesidades, documentos, tablero, historial, motivos de pérdida |
 | Ventas | Agenda, test drives sin superposición, tasación, presupuesto con cuotas, tope de descuento |
 | Administración | Trámites, cobros en USD/ARS, saldo, entrega, anulación |
 | Stock | 0 km, usados y demo; costos ocultos a vendedores; catálogo en `/public/stock.json` |
 | Postventa | Turnero web (`/turnos`), órdenes de reparación, encuestas, reclamos |
-| Gestión | Objetivos, reportes, audiencias, 6 roles, auditoría |
+| Gestión | Reglas automáticas (email, WhatsApp, tarea), ranking, objetivos, reportes, audiencias, 6 roles, auditoría |
 
 No incluye: telefonía IP, publicación en Mercado Libre/Facebook, envío masivo de emails, pasarela de pago, facturación ARCA ni planes de ahorro.
 
@@ -39,6 +39,8 @@ No incluye: telefonía IP, publicación en Mercado Libre/Facebook, envío masivo
 
 - **Leads:** `POST /integrations/leads` con `X-API-Key` (se crea en Configuración → Integraciones).
 - **WhatsApp Cloud API:** completá las variables `WHATSAPP_*` y apuntá el webhook a `/integrations/whatsapp`. Sin ellas se usa `wa.me`.
+
+- **Email:** completá `SMTP_*`. Sin esas variables, las reglas de email quedan registradas como no ejecutadas.
 
 ## Pruebas
 

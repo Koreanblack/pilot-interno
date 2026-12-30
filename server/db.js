@@ -63,6 +63,24 @@ INSERT INTO settings(key,value) VALUES ('sla_minutes','30'),('max_discount_pct',
  ('wa_autoreply','¡Hola! Gracias por escribir a BYD Grupo Jack. Un asesor te responde en breve.');
 `;
 
+// Cambios posteriores: agregar siempre al final, nunca editar una versión publicada.
+const V2 = `
+ALTER TABLE contacts ADD COLUMN company TEXT;
+ALTER TABLE leads ADD COLUMN business_type TEXT NOT NULL DEFAULT '0km';
+ALTER TABLE leads ADD COLUMN quality TEXT;
+ALTER TABLE leads ADD COLUMN qualified_at TEXT;
+ALTER TABLE leads ADD COLUMN needs TEXT;
+ALTER TABLE leads ADD COLUMN consent_notify INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE leads ADD COLUMN consent_ads INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE templates ADD COLUMN subject TEXT;
+CREATE TABLE favorites(user_id INTEGER NOT NULL REFERENCES users(id), lead_id INTEGER NOT NULL REFERENCES leads(id), PRIMARY KEY(user_id, lead_id)) WITHOUT ROWID;
+CREATE TABLE documents(id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL REFERENCES leads(id), name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, user_id INTEGER REFERENCES users(id), created_at TEXT NOT NULL);
+CREATE INDEX documents_lead ON documents(lead_id);
+CREATE TABLE automation_rules(id INTEGER PRIMARY KEY, name TEXT NOT NULL, event TEXT NOT NULL, source_id INTEGER REFERENCES sources(id), business_type TEXT, action TEXT NOT NULL, template_id INTEGER REFERENCES templates(id), task_title TEXT, delay_minutes INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+INSERT OR IGNORE INTO sources(name) VALUES ('TikTok'),('Chatbot');
+INSERT INTO models(name) SELECT 'Shark' WHERE NOT EXISTS(SELECT 1 FROM models WHERE name='Shark');
+`;
+
 export function openDb(path = process.env.DB_PATH || './data/crm.db') {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const raw = new DatabaseSync(path);
@@ -99,5 +117,6 @@ export function openDb(path = process.env.DB_PATH || './data/crm.db') {
   };
   const { user_version: v } = raw.prepare('PRAGMA user_version').get();
   if (v < 1) db.tx(() => raw.exec(SCHEMA + BASE + 'PRAGMA user_version=1;'));
+  if (v < 2) db.tx(() => raw.exec(`${V2}PRAGMA user_version=2;`));
   return db;
 }

@@ -8,7 +8,7 @@ export function report(db, u, q) {
   if (!can(u, 'leads')) fail(403, 'No tenés permiso');
   const from = day(q.from, `${today().slice(0, 8)}01`), to = `${day(q.to, today())}T99`;
   const L = scopeOf(u, 'leads'), S = scopeOf(u, 'sales'), a = [from, to];
-  const by = (col, join) => db.all(`SELECT COALESCE(${col},'Sin dato') name,COUNT(*) leads,SUM(t.status='ganado') won,SUM(t.status='perdido') lost FROM leads t ${join} WHERE t.created_at BETWEEN ? AND ? AND ${L} GROUP BY 1 ORDER BY 2 DESC`, ...a);
+  const by = (col, join) => db.all(`SELECT COALESCE(${col},'Sin dato') name,COUNT(*) leads,SUM(t.status='ganado') won,SUM(t.status='perdido') lost,SUM(COALESCE(t.quality,'')='buena') good,SUM(COALESCE(t.quality,'')='mala') bad FROM leads t ${join} WHERE t.created_at BETWEEN ? AND ? AND ${L} GROUP BY 1 ORDER BY 2 DESC`, ...a);
   const count = (sql) => db.get(`SELECT COUNT(*) n FROM leads t WHERE t.created_at BETWEEN ? AND ? AND ${L} AND ${sql}`, ...a).n;
   const visited = (kind) => `EXISTS(SELECT 1 FROM ${kind} WHERE x.lead_id=t.id)`;
   return {
@@ -41,6 +41,9 @@ export function dashboard(db, u) {
       unassigned: n(`SELECT COUNT(*) n FROM leads t WHERE status NOT IN ('ganado','perdido') AND user_id IS NULL AND ${L}`),
       month: n(`SELECT COUNT(*) n FROM leads t WHERE created_at LIKE ? AND ${L}`, `${month}%`),
     };
+    out.portfolio = db.all(`SELECT temperature name,COUNT(*) n FROM leads t WHERE status NOT IN ('ganado','perdido') AND ${L} GROUP BY 1 ORDER BY 2 DESC`);
+    // El ranking es visible para todo el equipo comercial, como referencia compartida.
+    out.ranking = db.all(`SELECT us.name,COUNT(*) n FROM sales s JOIN users us ON us.id=s.user_id WHERE s.status<>'anulada' AND s.created_at LIKE ? ${['supervisor', 'vendedor'].includes(u.role) ? `AND s.branch_id=${Number(u.branch_id) || 0}` : ''} GROUP BY us.id ORDER BY 2 DESC,1 LIMIT 10`, `${month}%`);
     out.goals = db.all(`SELECT us.name,t.target,(SELECT COUNT(*) FROM sales s WHERE s.user_id=t.user_id AND s.status<>'anulada' AND s.created_at LIKE t.month||'%') done FROM goals t JOIN users us ON us.id=t.user_id WHERE t.month=? AND ${scopeOf(u, 'goals')} ORDER BY us.name`, month);
   }
   if (can(u, 'sales')) out.sales = {

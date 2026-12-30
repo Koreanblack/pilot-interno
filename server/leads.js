@@ -1,5 +1,8 @@
 import { now } from './db.js';
 import { fail } from './auth.js';
+import { emit } from './messaging.js';
+
+export const BUSINESS = ['0km', 'usado', 'plan', 'flota'];
 
 // Lleva teléfonos argentinos a 10 dígitos (área + número), sin 54, 9, 0 ni 15.
 export function normPhone(raw) {
@@ -62,11 +65,17 @@ export function firstContactTask(db, leadId, userId) {
 
 const lookup = (db, table, v) => {
   if (!v) return null;
+  // Las planillas de campañas traen «BYD BYD DOLPHIN MINI»: se ignora la marca repetida.
+  if (table === 'models') {
+    const n = String(v).trim().replace(/^(byd\s+)+/i, '');
+    const m = db.get(`SELECT id FROM models WHERE active=1 AND (id=? OR name=? COLLATE NOCASE OR ? LIKE name||' %' OR name LIKE ?||' %') ORDER BY LENGTH(name) DESC LIMIT 1`, Number(v) || 0, n, n, n.replace(/[%_]/g, ''));
+    return m?.id ?? null;
+  }
   return db.get(`SELECT id FROM ${table} WHERE active=1 AND (id=? OR name=? COLLATE NOCASE) LIMIT 1`, Number(v) || 0, String(v).trim())?.id ?? null;
 };
 
 /** Alta única para todos los canales. Deduplica por teléfono/email contra oportunidades abiertas. */
-export function intake(db, input, { user = null, manual = false } = {}) {
+export function intake(db, input, { user = null, manual = false, rules = true } = {}) {
   return db.tx(() => {
     const contact_id = upsertContact(db, input, user?.id);
     const message = text(input.message, 4000);
@@ -83,6 +92,8 @@ export function intake(db, input, { user = null, manual = false } = {}) {
       source_id: lookup(db, 'sources', input.source_id ?? input.source),
       branch_id: lookup(db, 'branches', input.branch_id ?? input.branch),
       created_at: now(), updated_at: now(),
+      business_type: BUSINESS.includes(input.business_type) ? input.business_type : '0km',
+      consent_notify: input.consent_notify === true ? 1 : 0, consent_ads: input.consent_ads === true ? 1 : 0,
     };
     if (manual && user.role === 'vendedor') Object.assign(lead, { user_id: user.id, branch_id: user.branch_id });
     else {
@@ -92,6 +103,7 @@ export function intake(db, input, { user = null, manual = false } = {}) {
     const id = db.insert('leads', lead);
     logActivity(db, id, user?.id, 'sistema', `Lead ingresado${message ? `: ${message}` : ''}`);
     firstContactTask(db, id, lead.user_id);
+    if (rules) emit(db, 'lead_creado', id);
     return { id, duplicate: false };
   });
 }

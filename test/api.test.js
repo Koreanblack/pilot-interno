@@ -128,3 +128,29 @@ test('todos los listados responden y recursos raros no', async () => {
   for (const k of ['admin', 'sup', 'v1', 'adm', 'post']) await ok(k, 'GET', '/api/dashboard');
   await no(404, 'admin', 'GET', '/api/constructor'); await no(404, 'admin', 'GET', '/api/sessions');
 });
+
+test('calificación, necesidades, asistencia, documentos y reglas', async () => {
+  await ok('ger', 'POST', '/api/automation_rules', { name: 'Llamar de nuevo', event: 'buen_lead', action: 'tarea', task_title: 'Segundo llamado', delay_minutes: 60 });
+  const tpl = (await ok('ger', 'GET', '/api/templates')).rows[0];
+  await ok('ger', 'POST', '/api/automation_rules', { name: 'Bienvenida', event: 'lead_creado', action: 'email', template_id: tpl.id }); await no(400, 'ger', 'POST', '/api/automation_rules', { name: 'x', event: 'venta', action: 'email' });
+  const { id } = await ok('v1', 'POST', '/api/leads', { name: 'Hugo', phone: '1144440070', email: 'h@example.com', model: 'BYD BYD DOLPHIN MINI', business_type: 'plan' });
+  await new Promise((r) => setTimeout(r, 50));
+  let f = await ok('v1', 'GET', `/api/leads/${id}/full`);
+  assert.equal(f.lead.model, 'Dolphin Mini'); assert.match(f.activities[0].body, /Bienvenida.*no ejecutada.*SMTP/);
+  assert.ok((await ok('v1', 'GET', '/api/leads?uncontacted=1')).rows.some((l) => l.id === id));
+  await no(400, 'v1', 'PATCH', `/api/tasks/${f.tasks[0].id}`, { missed: true, due_at: '2020-01-01T10:00' }); await ok('v1', 'PATCH', `/api/tasks/${f.tasks[0].id}`, { missed: true, outcome: 'No atendió', due_at: '2030-02-01T10:00' });
+  await ok('v1', 'PATCH', `/api/tasks/${f.tasks[0].id}`, { done: true, outcome: 'Hablamos' });
+  await no(404, 'v2', 'POST', `/api/leads/${id}/qualify`, { quality: 'buena' }); await ok('v1', 'POST', `/api/leads/${id}/qualify`, { quality: 'buena' });
+  await no(400, 'v1', 'POST', `/api/leads/${id}/qualify`, { quality: 'mala' }); await no(400, 'ger', 'PATCH', `/api/leads/${id}`, { business_type: '0km' });
+  await ok('v1', 'PUT', `/api/leads/${id}/needs`, { usage: 'Ciudad', otra: 'x' }); await ok('v1', 'PUT', `/api/leads/${id}/favorite`, { on: true });
+  assert.equal((await ok('v1', 'POST', `/api/leads/${id}/assist`, { body: 'Ayuda con el usado' })).to, 'sup');
+  const up = (who, body) => fetch(`${base}/api/leads/${id}/documents?name=dni.pdf`, { method: 'POST', headers: { cookie: as[who], 'content-type': 'application/octet-stream' }, body });
+  assert.equal((await up('v1', '<script>')).status, 400); assert.equal((await up('v2', '%PDF-1.4')).status, 404);
+  const doc = await (await up('v1', '%PDF-1.4 x')).json(); await no(404, 'v2', 'GET', `/api/leads/${id}/documents/${doc.id}`);
+  assert.match((await call('v1', 'GET', `/api/leads/${id}/documents/${doc.id}`)).h.get('content-disposition'), /attachment/);
+  await new Promise((r) => setTimeout(r, 50));
+  f = await ok('v1', 'GET', `/api/leads/${id}/full`); assert.ok(f.tasks.some((t) => t.title === 'Segundo llamado')); assert.ok(f.lead.first_contact_at); assert.ok(f.favorite); assert.equal(JSON.parse(f.lead.needs).otra, undefined);
+  const { id: bad } = await ok('v1', 'POST', '/api/leads', { name: 'Iris', phone: '1144440071' });
+  await no(400, 'v1', 'POST', `/api/leads/${bad}/qualify`, { quality: 'mala' }); await ok('v1', 'POST', `/api/leads/${bad}/qualify`, { quality: 'mala', loss_reason_id: 1 });
+  assert.equal((await ok('v1', 'GET', `/api/leads/${bad}`)).status, 'perdido');
+});

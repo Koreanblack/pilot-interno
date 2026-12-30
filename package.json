@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "description": "CRM de gestión propio para BYD Grupo Jack",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server/index.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
@@ -12,5 +14,8 @@
     "backup": "node --disable-warning=ExperimentalWarning server/backup.js",
     "test": "node --disable-warning=ExperimentalWarning --test"
   },
-  "dependencies": { "express": "^5.1.0" }
+  "dependencies": {
+    "express": "^5.1.0",
+    "nodemailer": "^11.4.1"
+  }
 }

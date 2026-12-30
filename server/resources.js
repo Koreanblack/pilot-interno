@@ -1,6 +1,6 @@
 import { now, today } from './db.js';
 import { fail, hashPassword, token } from './auth.js';
-import { normPhone } from './leads.js';
+import { normPhone, BUSINESS } from './leads.js';
 
 export const ROLES = ['admin', 'gerente', 'supervisor', 'vendedor', 'administracion', 'postventa'];
 export const LEAD_STATUS = ['nuevo', 'contactado', 'calificado', 'test_drive', 'negociacion', 'ganado', 'perdido'];
@@ -23,7 +23,17 @@ export const R = {
   sources: { read: ROLES, write: MGR, fields: { name: s(req), active: b() }, order: 't.name' },
   loss_reasons: { read: ROLES, write: MGR, fields: { name: s(req), active: b() }, order: 't.name' },
   models: { read: ROLES, write: MGR, fields: { name: s(req), version: s(), powertrain: s(), list_price: n(), currency: e(CUR), active: b() }, order: 't.name' },
-  templates: { read: ROLES, write: LEADERS, remove: true, fields: { name: s(req), body: s({ ...req, max: 2000 }) }, order: 't.name' },
+  templates: { read: ROLES, write: LEADERS, remove: true, fields: { name: s(req), subject: s(), body: s({ ...req, max: 2000 }) }, order: 't.name' },
+  automation_rules: {
+    read: MGR, write: MGR, remove: true, order: 't.id',
+    fields: { name: s(req), event: e(['lead_creado', 'buen_lead', 'mal_lead', 'venta', 'entrega'], req), source_id: r('sources'), business_type: s(), action: e(['email', 'whatsapp', 'tarea'], req), template_id: r('templates'), task_title: s(), delay_minutes: i({ max: 525600 }), active: b() },
+    select: 's.name source,p.name template', join: 'LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN templates p ON p.id=t.template_id',
+    before(db, u, row, old) {
+      const m = { ...old, ...row };
+      if (m.business_type && !BUSINESS.includes(m.business_type)) fail(400, 'Tipo de negocio inválido');
+      if (m.action === 'tarea' ? !m.task_title : !m.template_id) fail(400, m.action === 'tarea' ? 'Indicá el título de la tarea' : 'Elegí la plantilla');
+    },
+  },
   assignment_rules: {
     read: MGR, write: MGR, remove: true, order: 't.position,t.id',
     fields: { position: i(), source_id: r('sources'), model_id: r('models'), target_branch_id: r('branches'), target_user_id: r('users'), active: b() },
@@ -50,7 +60,7 @@ export const R = {
   },
   contacts: {
     read: ROLES, write: ROLES, search: ['t.name', 't.phone', 't.phone_norm', 't.email', 't.doc'], order: 't.id DESC', filters: [],
-    fields: { name: s(req), doc: s(), phone: s(), email: s({ lower: true }), address: s(), city: s(), birthdate: d(), marketing_opt_out: b(), notes: s({ max: 4000 }) },
+    fields: { name: s(req), doc: s(), phone: s(), email: s({ lower: true }), address: s(), city: s(), birthdate: d(), company: s(), marketing_opt_out: b(), notes: s({ max: 4000 }) },
     scope: (u) => u.role === 'vendedor' ? `(t.created_by=${u.id} OR EXISTS(SELECT 1 FROM leads x WHERE x.contact_id=t.id AND x.user_id=${u.id}))` : '1=1',
     before(db, u, row, old) {
       if ('phone' in row) row.phone_norm = normPhone(row.phone);
@@ -63,18 +73,20 @@ export const R = {
   },
   leads: {
     read: SALES, write: SALES, noCreate: true, scope: scoped('t.branch_id', 't.user_id'), date: 't.created_at',
-    fields: { status: e(LEAD_STATUS), temperature: e(['frio', 'tibio', 'caliente']), loss_reason_id: r('loss_reasons'), model_id: r('models'), source_id: r('sources'), branch_id: r('branches'), user_id: r('users'), campaign: s() },
-    filters: ['status', 'temperature', 'source_id', 'model_id', 'branch_id', 'user_id', 'contact_id'],
+    fields: { status: e(LEAD_STATUS), temperature: e(['frio', 'tibio', 'caliente']), loss_reason_id: r('loss_reasons'), model_id: r('models'), source_id: r('sources'), branch_id: r('branches'), user_id: r('users'), campaign: s(), business_type: e(BUSINESS), consent_notify: b(), consent_ads: b() },
+    flags: { uncontacted: () => `t.first_contact_at IS NULL AND t.status NOT IN ('ganado','perdido')`, favorite: (_v, u) => `EXISTS(SELECT 1 FROM favorites f WHERE f.lead_id=t.id AND f.user_id=${Number(u.id)})` },
+    filters: ['quality', 'business_type', 'status', 'temperature', 'source_id', 'model_id', 'branch_id', 'user_id', 'contact_id'],
     search: ['c.name', 'c.phone', 'c.phone_norm', 'c.email'], order: 't.id DESC',
     select: `c.name contact,c.phone,c.email,s.name source,m.name model,b.name branch,u.name seller,lr.name loss_reason,(SELECT MIN(due_at) FROM tasks k WHERE k.lead_id=t.id AND k.done_at IS NULL) next_task`,
     join: 'JOIN contacts c ON c.id=t.contact_id LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN models m ON m.id=t.model_id LEFT JOIN branches b ON b.id=t.branch_id LEFT JOIN users u ON u.id=t.user_id LEFT JOIN loss_reasons lr ON lr.id=t.loss_reason_id',
     before(db, u, row, old) {
-      if (u.role === 'vendedor' && ['user_id', 'branch_id', 'source_id'].some((k) => k in row && row[k] !== old[k])) fail(403, 'Solo un supervisor puede reasignar');
+      if (u.role === 'vendedor' && ['user_id', 'branch_id'].some((k) => k in row && row[k] !== old[k])) fail(403, 'Solo un supervisor puede reasignar');
       if (row.user_id && row.user_id !== old.user_id) {
         const t = db.get('SELECT branch_id FROM users WHERE id=? AND active=1', row.user_id) || fail(400, 'Vendedor inactivo');
         if (u.role === 'supervisor' && t.branch_id !== u.branch_id) fail(403, 'El vendedor es de otra sucursal');
         row.branch_id = t.branch_id;
       } else if (u.role === 'supervisor' && 'branch_id' in row && row.branch_id !== old.branch_id) fail(403, 'No podés mover leads a otra sucursal');
+      if (old.quality && ['source_id', 'business_type'].some((k) => k in row && row[k] !== old[k])) fail(400, 'El origen y el tipo de negocio no se editan después de calificar');
       const st = row.status;
       if (st && st !== old.status) {
         if (st === 'ganado') fail(400, 'El lead pasa a ganado al registrar la venta');
@@ -83,6 +95,7 @@ export const R = {
         if (old.status === 'perdido' && db.get(`SELECT 1 FROM leads WHERE contact_id=? AND id<>? AND status NOT IN ('ganado','perdido')`, old.contact_id, old.id)) fail(409, 'El cliente ya tiene otro lead abierto');
         row.closed_at = st === 'perdido' ? now() : null;
         if (st !== 'perdido') row.loss_reason_id = null;
+        if (old.status === 'perdido' && old.quality === 'mala') Object.assign(row, { quality: null, qualified_at: null });
       }
       row.updated_at = now();
     },
@@ -101,9 +114,9 @@ export const R = {
   tasks: {
     read: ROLES, write: ROLES, scope: (u) => LEADERS.includes(u.role) ? byOwner(u) : `t.user_id=${u.id}`, date: 't.due_at', order: 't.due_at', filters: ['kind', 'user_id', 'lead_id', 'vehicle_id'],
     flags: { open: (v) => (v === '1' ? 't.done_at IS NULL' : 't.done_at IS NOT NULL') },
-    fields: { lead_id: r('leads'), user_id: r('users'), kind: e(['llamada', 'whatsapp', 'email', 'visita', 'test_drive', 'otro'], req), title: s(req), due_at: dt(req), vehicle_id: r('vehicles'), done: { type: 'bool', virtual: true }, outcome: s() },
-    select: `c.name contact,c.phone,u.name user,COALESCE(v.description,m.name) vehicle`,
-    join: 'LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN contacts c ON c.id=l.contact_id JOIN users u ON u.id=t.user_id LEFT JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN models m ON m.id=v.model_id',
+    fields: { lead_id: r('leads'), user_id: r('users'), kind: e(['llamada', 'whatsapp', 'email', 'visita', 'test_drive', 'otro'], req), title: s(req), due_at: dt(req), vehicle_id: r('vehicles'), done: { type: 'bool', virtual: true }, missed: { type: 'bool', virtual: true }, outcome: s() },
+    select: `c.name contact,c.phone,u.name user,COALESCE(v.description,m.name) vehicle,l.temperature,s.name source,lm.name model`,
+    join: 'LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN contacts c ON c.id=l.contact_id JOIN users u ON u.id=t.user_id LEFT JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN models m ON m.id=v.model_id LEFT JOIN sources s ON s.id=l.source_id LEFT JOIN models lm ON lm.id=l.model_id',
     before(db, u, row, old, input) {
       if (!old) { row.created_at = now(); row.user_id ??= u.id; }
       if (row.user_id && row.user_id !== u.id && row.user_id !== old?.user_id) {
@@ -111,6 +124,11 @@ export const R = {
         if (u.role === 'supervisor' && db.get('SELECT branch_id FROM users WHERE id=?', row.user_id).branch_id !== u.branch_id) fail(403, 'El usuario es de otra sucursal');
       }
       if ('done' in input) row.done_at = input.done ? (old?.done_at || now()) : null;
+      if (input.missed && old) {
+        if (!row.due_at || row.due_at <= now()) fail(400, 'Reprogramá la tarea a una fecha futura');
+        if (old.lead_id) db.insert('activities', { lead_id: old.lead_id, user_id: u.id, kind: 'sistema', body: `Tarea no realizada: ${old.title}${row.outcome ? ` — ${row.outcome}` : ''}`, created_at: now() });
+        row.outcome = null;
+      }
       const m = { ...old, ...row };
       if (m.kind === 'test_drive' && !m.lead_id) fail(400, 'El test drive necesita un lead');
       if (m.kind === 'test_drive' && m.vehicle_id && !m.done_at && db.get(`SELECT 1 FROM tasks WHERE kind='test_drive' AND vehicle_id=? AND id<>? AND done_at IS NULL AND ABS(julianday(due_at)-julianday(?))*1440 < 59.5`, m.vehicle_id, old?.id ?? 0, m.due_at)) fail(409, 'Esa unidad ya tiene un test drive en ese horario');
@@ -118,6 +136,7 @@ export const R = {
     after(db, u, id, old, row) {
       const t = db.get('SELECT * FROM tasks WHERE id=?', id);
       if (t.lead_id && row.done_at && !old?.done_at) db.insert('activities', { lead_id: t.lead_id, user_id: u.id, kind: 'sistema', body: `Tarea cumplida: ${t.title}${t.outcome ? ` — ${t.outcome}` : ''}`, created_at: now() });
+      if (t.lead_id && row.done_at && !old?.done_at && t.kind !== 'otro') db.run(`UPDATE leads SET first_contact_at=COALESCE(first_contact_at,?),status=CASE status WHEN 'nuevo' THEN 'contactado' ELSE status END,updated_at=? WHERE id=?`, now(), now(), t.lead_id);
       if (!old && t.kind === 'test_drive') db.run(`UPDATE leads SET status='test_drive',updated_at=? WHERE id=? AND status IN ('nuevo','contactado','calificado')`, now(), t.lead_id);
     },
   },
@@ -273,7 +292,7 @@ export function listRows(db, u, name, q, max = 200) {
   if (!def || !can(u, name)) fail(403, 'No tenés permiso');
   const where = [scopeOf(u, name)], args = [];
   for (const f of def.filters || []) if (q[f]) { where.push(`t.${f}=?`); args.push(String(q[f])); }
-  for (const [k, fn] of Object.entries(def.flags || {})) if (q[k]) where.push(fn(String(q[k])));
+  for (const [k, fn] of Object.entries(def.flags || {})) if (q[k]) where.push(fn(String(q[k]), u));
   if (def.date && q.from) { where.push(`${def.date}>=?`); args.push(String(q.from)); }
   if (def.date && q.to) { where.push(`${def.date}<=?`); args.push(`${String(q.to)}T99`); }
   if (q.q && def.search) {

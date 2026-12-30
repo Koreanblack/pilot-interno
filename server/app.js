@@ -5,6 +5,7 @@ import { now, today } from './db.js';
 import { setupAuth, HttpError, fail, sha, token, limiter } from './auth.js';
 import { R, LEAD_STATUS, can, getRow, listRows, saveRow, removeRow, audit, newSurvey, newCode } from './resources.js';
 import { intake, logActivity, waNumber, upsertContact, normPhone } from './leads.js';
+import { sendWhatsApp, sendMail, waEnabled, mailEnabled, emit } from './messaging.js';
 import { report, dashboard, audience } from './reports.js';
 
 const PUBLIC = fileURLToPath(new URL('../public', import.meta.url));
@@ -19,18 +20,6 @@ export function toCsv(rows) {
   return `\ufeff${[cols, ...rows.map((r) => cols.map((c) => r[c]))].map((l) => l.map(cell).join(';')).join('\r\n')}`;
 }
 const sendCsv = (res, name, rows) => res.type('text/csv').attachment(`${name}-${today()}.csv`).send(toCsv(rows));
-
-async function sendWhatsApp(phone, body) {
-  const { WHATSAPP_TOKEN: t, WHATSAPP_PHONE_ID: id, WHATSAPP_GRAPH_URL: base = 'https://graph.facebook.com/v23.0' } = process.env;
-  const r = await fetch(`${base}/${id}/messages`, {
-    method: 'POST', signal: AbortSignal.timeout(15000), headers: { authorization: `Bearer ${t}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ messaging_product: 'whatsapp', to: waNumber(phone), type: 'text', text: { body } }),
-  }).catch(() => fail(502, 'No se pudo conectar con WhatsApp'));
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) fail(502, `WhatsApp rechazó el envío: ${j.error?.message || r.status}`);
-  return j.messages?.[0]?.id ?? null;
-}
-const waEnabled = () => !!(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID);
 
 export function createApp(db) {
   const app = express();
@@ -132,7 +121,7 @@ export function createApp(db) {
     const u = req.user;
     const users = u.role === 'vendedor' ? [{ id: u.id, name: u.name, role: u.role, branch_id: u.branch_id, active: 1 }]
       : db.all(`SELECT id,name,role,branch_id,active FROM users WHERE ${u.role === 'supervisor' ? `branch_id=${Number(u.branch_id) || 0}` : '1=1'} ORDER BY name`);
-    res.json({ branches: act('branches'), sources: act('sources'), loss_reasons: act('loss_reasons'), models: act('models'), templates: act('templates'), users, lead_status: LEAD_STATUS, whatsapp: waEnabled(), company: db.setting('company') });
+    res.json({ branches: act('branches'), sources: act('sources'), loss_reasons: act('loss_reasons'), models: act('models'), templates: act('templates'), users, lead_status: LEAD_STATUS, whatsapp: waEnabled(), mail: mailEnabled(), company: db.setting('company') });
   });
   api.get('/dashboard', (req, res) => res.json(dashboard(db, req.user)));
   api.get('/reports', (req, res) => res.json(report(db, req.user, req.query)));
@@ -181,7 +170,7 @@ export function createApp(db) {
     if (!Array.isArray(rows) || !rows.length || rows.length > 2000) fail(400, 'El archivo debe tener entre 1 y 2000 filas');
     const out = { created: 0, duplicates: 0, errors: [] };
     rows.forEach((r, i) => {
-      try { intake(db, { source: 'Importación', ...r }, { user: req.user }).duplicate ? out.duplicates++ : out.created++; }
+      try { intake(db, { source: 'Importación', ...r }, { user: req.user, rules: false }).duplicate ? out.duplicates++ : out.created++; }
       catch (e) { if (!(e instanceof HttpError)) throw e; out.errors.push({ row: i + 2, error: e.message }); }
     });
     audit(db, req.user, 'importar', 'leads', null, { created: out.created, duplicates: out.duplicates, errors: out.errors.length });
@@ -189,7 +178,8 @@ export function createApp(db) {
   });
   api.get('/leads/:id/full', (req, res) => {
     const u = req.user, lead = getRow(db, u, 'leads', req.params.id), sub = (t) => listRows(db, u, t, { lead_id: lead.id }).rows;
-    res.json({ lead, contact: getRow(db, u, 'contacts', lead.contact_id), activities: db.all('SELECT a.*,u.name user FROM activities a LEFT JOIN users u ON u.id=a.user_id WHERE lead_id=? ORDER BY a.id DESC', lead.id),
+    res.json({ lead, favorite: !!db.get('SELECT 1 FROM favorites WHERE lead_id=? AND user_id=?', lead.id, u.id), documents: db.all('SELECT d.id,d.name,d.size,d.created_at,u.name user FROM documents d LEFT JOIN users u ON u.id=d.user_id WHERE lead_id=? ORDER BY d.id DESC', lead.id),
+      contact: getRow(db, u, 'contacts', lead.contact_id), activities: db.all('SELECT a.*,u.name user FROM activities a LEFT JOIN users u ON u.id=a.user_id WHERE lead_id=? ORDER BY a.id DESC', lead.id),
       tasks: sub('tasks'), quotes: sub('quotes'), appraisals: sub('appraisals'), sale: db.get(`SELECT id FROM sales WHERE lead_id=? AND status<>'anulada'`, lead.id) || null });
   });
   api.post('/leads/:id/activities', async (req, res) => {
@@ -198,6 +188,7 @@ export function createApp(db) {
     if (!['nota', 'llamada', 'whatsapp', 'email', 'visita'].includes(kind)) fail(400, 'Tipo inválido');
     let external_id = null;
     if (kind === 'whatsapp' && send) { if (!waEnabled()) fail(400, 'WhatsApp API no está configurado'); external_id = await sendWhatsApp(lead.phone, body); }
+    if (kind === 'email' && send) external_id = await sendMail(lead.email || fail(400, 'El cliente no tiene email'), String(req.body.subject || db.setting('company')).slice(0, 200), body);
     db.tx(() => {
       logActivity(db, lead.id, u.id, kind, body, { direction: kind === 'nota' ? null : 'saliente', external_id });
       const patch = { updated_at: now() };
@@ -207,6 +198,53 @@ export function createApp(db) {
     });
     res.status(201).json({ ok: true });
   });
+
+  api.post('/leads/:id/qualify', (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id), { quality } = req.body || {};
+    if (!['buena', 'mala'].includes(quality)) fail(400, 'Elegí buen lead o mal lead');
+    if (l.quality) fail(400, 'El lead ya fue calificado');
+    if (['ganado', 'perdido'].includes(l.status)) fail(400, 'El lead está cerrado');
+    db.tx(() => {
+      if (quality === 'mala') saveRow(db, req.user, 'leads', l.id, { status: 'perdido', loss_reason_id: req.body.loss_reason_id });
+      else if (['nuevo', 'contactado'].includes(l.status)) saveRow(db, req.user, 'leads', l.id, { status: 'calificado' });
+      db.update('leads', l.id, { quality, qualified_at: now() });
+      logActivity(db, l.id, req.user.id, 'sistema', quality === 'buena' ? 'Calificado como buen lead' : 'Calificado como mal lead');
+    });
+    emit(db, quality === 'buena' ? 'buen_lead' : 'mal_lead', l.id);
+    res.json({ ok: true });
+  });
+  api.put('/leads/:id/needs', (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id), keys = ['usage', 'current_vehicle', 'budget', 'payment', 'term', 'charging', 'priorities', 'decision_maker'];
+    db.update('leads', l.id, { needs: JSON.stringify(Object.fromEntries(keys.map((k) => [k, String(req.body?.[k] ?? '').trim().slice(0, 1000)]))), updated_at: now() });
+    audit(db, req.user, 'editar', 'necesidades', l.id);
+    res.json({ ok: true });
+  });
+  api.put('/leads/:id/favorite', (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id);
+    if (req.body?.on) db.run('INSERT OR IGNORE INTO favorites(user_id,lead_id) VALUES (?,?)', req.user.id, l.id); else db.run('DELETE FROM favorites WHERE user_id=? AND lead_id=?', req.user.id, l.id);
+    res.json({ ok: true });
+  });
+  api.post('/leads/:id/assist', (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id), why = String(req.body?.body || '').trim().slice(0, 300) || fail(400, 'Contá qué necesitás');
+    const boss = db.get(`SELECT id,name FROM users WHERE active=1 AND id<>? AND ((role='supervisor' AND branch_id=?) OR role='gerente') ORDER BY role='supervisor' DESC,id LIMIT 1`, req.user.id, l.branch_id) || fail(400, 'No hay supervisor ni gerente activo');
+    db.tx(() => {
+      db.insert('tasks', { lead_id: l.id, user_id: boss.id, kind: 'otro', title: `Asistencia para ${req.user.name}: ${why}`, due_at: now().slice(0, 16), created_at: now() });
+      logActivity(db, l.id, req.user.id, 'sistema', `Pidió asistencia a ${boss.name}: ${why}`);
+    });
+    res.status(201).json({ to: boss.name });
+  });
+  // Documentos: se guardan en la base para que el backup los incluya. El tipo se valida por contenido.
+  const sniff = (b) => (b.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/jpeg' : b.subarray(0, 8).toString('latin1') === '\x89PNG\r\n\x1a\n' ? 'image/png' : null);
+  api.post('/leads/:id/documents', express.raw({ type: 'application/octet-stream', limit: '10mb' }), (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id), name = String(req.query.name || '').replace(/[\x00-\x1f/\\]/g, '').slice(0, 150) || fail(400, 'Falta el nombre');
+    const mime = (Buffer.isBuffer(req.body) && sniff(req.body)) || fail(400, 'Solo se aceptan PDF, JPG o PNG');
+    const id = db.insert('documents', { lead_id: l.id, name, mime, size: req.body.length, data: req.body, user_id: req.user.id, created_at: now() });
+    logActivity(db, l.id, req.user.id, 'sistema', `Documento adjuntado: ${name}`); audit(db, req.user, 'crear', 'documents', id, { lead_id: l.id, name });
+    res.status(201).json({ id });
+  });
+  const docFor = (req) => { const l = getRow(db, req.user, 'leads', req.params.id); return db.get('SELECT * FROM documents WHERE id=? AND lead_id=?', Number(req.params.doc) || 0, l.id) || fail(404, 'No encontrado'); };
+  api.get('/leads/:id/documents/:doc', (req, res) => { const d = docFor(req); audit(db, req.user, 'descargar', 'documents', d.id); res.type(d.mime).attachment(d.name).send(Buffer.from(d.data)); });
+  api.delete('/leads/:id/documents/:doc', (req, res) => { allow(req.user, 'admin', 'gerente', 'supervisor'); const d = docFor(req); db.run('DELETE FROM documents WHERE id=?', d.id); audit(db, req.user, 'borrar', 'documents', d.id, { lead_id: d.lead_id, name: d.name }); res.json({ ok: true }); });
 
   // Usado tasado -> stock
   api.post('/appraisals/:id/stock', (req, res) => {
@@ -242,6 +280,7 @@ export function createApp(db) {
       db.update('leads', l.id, { status: 'ganado', closed_at: now(), updated_at: now() });
       db.run(`UPDATE tasks SET done_at=?,outcome='Venta registrada' WHERE lead_id=? AND done_at IS NULL`, now(), l.id);
       logActivity(db, l.id, u.id, 'sistema', `Venta #${sid} registrada`);
+      emit(db, 'venta', l.id);
       audit(db, u, 'crear', 'sales', sid, { quote_id: q.id, vehicle_id: v.id });
       return sid;
     });
@@ -299,6 +338,7 @@ export function createApp(db) {
       db.update('vehicles', s.vehicle_id, { status: 'entregado' });
       newSurvey(db, 'venta', s.contact_id, { sale_id: s.id });
       logActivity(db, s.lead_id, req.user.id, 'sistema', 'Unidad entregada');
+      emit(db, 'entrega', s.lead_id);
       audit(db, req.user, 'entregar', 'sales', s.id);
     });
     res.json({ ok: true });
