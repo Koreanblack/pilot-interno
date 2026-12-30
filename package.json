@@ -1,0 +1,16 @@
+{
+  "name": "crm-grupo-jack",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CRM de gestión propio para BYD Grupo Jack",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
+    "demo": "node --disable-warning=ExperimentalWarning server/demo.js",
+    "backup": "node --disable-warning=ExperimentalWarning server/backup.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  },
+  "dependencies": { "express": "^5.1.0" }
+}
