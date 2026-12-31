@@ -8,7 +8,7 @@ const pw = 'demo-grupo-jack', h = hashPassword(pw);
 db.tx(() => {
   const b = ['Sucursal A', 'Sucursal B'].map((name) => db.insert('branches', { name, address: 'Dirección de ejemplo' }));
   const u = {}; for (const [k, name, role, br] of [['admin', 'Admin Demo', 'admin'], ['gerente', 'Gerente Demo', 'gerente'], ['supervisor', 'Supervisor Demo', 'supervisor', b[0]], ['ventas1', 'Vendedor Uno', 'vendedor', b[0]], ['ventas2', 'Vendedor Dos', 'vendedor', b[0]], ['ventas3', 'Vendedor Tres', 'vendedor', b[1]], ['administracion', 'Administración Demo', 'administracion'], ['taller', 'Taller Demo', 'postventa']]) u[k] = db.insert('users', { name, email: `${k}@demo.local`, password_hash: h, role, branch_id: br, created_at: now() });
-  const M = db.all('SELECT * FROM models'); M.forEach((m, i) => db.update('models', m.id, { list_price: [20000, 30000, 40000][i] }));
+  const M = db.all('SELECT * FROM models'); M.forEach((m, i) => db.update('models', m.id, { list_price: [20000, 30000, 40000, 50000][i] ?? 30000 }));
   const colors = ['Blanco', 'Negro', 'Gris', 'Azul'];
   for (let i = 0; i < 14; i++) { const m = M[i % 3]; db.insert('vehicles', { condition: i === 0 ? 'demo' : '0km', model_id: m.id, year: 2026, vin: `DEMO${String(i).padStart(5, '0')}`, color: colors[i % 4], branch_id: b[i % 2], status: i % 5 === 4 ? 'en_transito' : 'disponible', cost: [17000, 26000, 35000][i % 3], price: [20000, 30000, 40000][i % 3], arrived_at: today(-i * 6), published: i % 2, created_at: now() }); }
   const S = ['Sitio web', 'WhatsApp', 'Instagram', 'Salón', 'Mercado Libre'], st = ['nuevo', 'contactado', 'calificado', 'test_drive', 'negociacion', 'perdido', 'nuevo'];
