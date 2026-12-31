@@ -2,11 +2,11 @@ import { now, today } from './db.js';
 import { fail, hashPassword, token } from './auth.js';
 import { normPhone, BUSINESS } from './leads.js';
 
-export const ROLES = ['admin', 'gerente', 'supervisor', 'vendedor', 'administracion', 'postventa'];
+export const ROLES = ['admin', 'gerente', 'supervisor', 'vendedor', 'administracion'];
 export const LEAD_STATUS = ['nuevo', 'contactado', 'calificado', 'test_drive', 'negociacion', 'ganado', 'perdido'];
 const CUR = ['USD', 'ARS'];
 const MGR = ['admin', 'gerente'], LEADERS = [...MGR, 'supervisor'], SALES = [...LEADERS, 'vendedor'];
-const SHOP = [...MGR, 'postventa'], BACK = [...MGR, 'administracion'];
+const BACK = [...MGR, 'administracion'];
 
 // Fragmento SQL que limita filas según el rol. Los ids salen de la sesión, nunca del cliente.
 const scoped = (branch, user) => (u) =>
@@ -19,7 +19,7 @@ const d = (x = {}) => ({ type: 'date', ...x }), dt = (x = {}) => ({ type: 'datet
 const req = { required: true };
 
 export const R = {
-  branches: { read: ROLES, write: ['admin'], fields: { name: s(req), address: s(), phone: s(), has_workshop: b(), active: b() }, order: 't.name' },
+  branches: { read: ROLES, write: ['admin'], fields: { name: s(req), address: s(), phone: s(), active: b() }, order: 't.name' },
   sources: { read: ROLES, write: MGR, fields: { name: s(req), active: b() }, order: 't.name' },
   loss_reasons: { read: ROLES, write: MGR, fields: { name: s(req), active: b() }, order: 't.name' },
   models: { read: ROLES, write: MGR, fields: { name: s(req), version: s(), powertrain: s(), list_price: n(), currency: e(CUR), active: b() }, order: 't.name' },
@@ -142,7 +142,7 @@ export const R = {
   },
   vehicles: {
     read: ROLES, write: BACK, date: 't.created_at', order: 't.id DESC', filters: ['status', 'condition', 'model_id', 'branch_id'], search: ['t.description', 't.vin', 't.plate', 't.color', 'm.name'],
-    fields: { condition: e(['0km', 'usado', 'demo'], req), model_id: r('models'), description: s(), year: i({ min: 1950, max: 2100 }), vin: s({ upper: true }), plate: s({ upper: true }), color: s(), km: i(), branch_id: r('branches'), status: e(['en_transito', 'disponible', 'reservado', 'entregado', 'baja']), cost: n(), price: n(), currency: e(CUR), arrived_at: d(), published: b(), notes: s({ max: 2000 }) },
+    fields: { condition: e(['0km', 'usado', 'demo'], req), model_id: r('models'), description: s(), year: i({ min: 1950, max: 2100 }), vin: s({ upper: true }), plate: s({ upper: true }), color: s(), km: i(), branch_id: r('branches'), status: e(['en_transito', 'disponible', 'reservado', 'entregado', 'baja']), cost: n(), price: n(), currency: e(CUR), arrived_at: d(), location: s(), published: b(), notes: s({ max: 2000 }) },
     select: `m.name model,m.version,b.name branch,CAST(julianday('now')-julianday(COALESCE(t.arrived_at,t.created_at)) AS INTEGER) stock_days`,
     join: 'LEFT JOIN models m ON m.id=t.model_id LEFT JOIN branches b ON b.id=t.branch_id',
     mask(u, row) { if (!BACK.includes(u.role)) delete row.cost; },
@@ -215,49 +215,18 @@ export const R = {
     read: [...SALES, 'administracion'], write: BACK, noCreate: true, scope: scoped('t.branch_id', 't.user_id'), date: 't.created_at', order: 't.id DESC', filters: ['status', 'branch_id', 'user_id', 'contact_id'], search: ['c.name', 'v.vin', 'v.plate', 'm.name'],
     fields: { delivery_at: dt(), notes: s({ max: 2000 }) },
     select: `c.name contact,c.phone,u.name seller,b.name branch,COALESCE(m.name,v.description) vehicle,v.vin,v.color,v.plate,
-      ROUND(t.price-t.trade_in-COALESCE((SELECT SUM(applied) FROM payments p WHERE p.sale_id=t.id AND p.voided_at IS NULL),0),2) balance,
+      f.status folder,ROUND(t.price-t.trade_in-COALESCE((SELECT SUM(applied) FROM payments p WHERE p.sale_id=t.id AND p.voided_at IS NULL),0),2) balance,
       (SELECT name FROM sale_steps x WHERE x.sale_id=t.id AND x.done_at IS NULL ORDER BY position LIMIT 1) stage`,
-    join: 'JOIN contacts c ON c.id=t.contact_id LEFT JOIN users u ON u.id=t.user_id LEFT JOIN branches b ON b.id=t.branch_id JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN models m ON m.id=v.model_id',
+    join: 'JOIN contacts c ON c.id=t.contact_id LEFT JOIN users u ON u.id=t.user_id LEFT JOIN branches b ON b.id=t.branch_id JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN models m ON m.id=v.model_id LEFT JOIN sale_folders f ON f.sale_id=t.id',
     before(db, u, row, old) { if (old.status !== 'activa') fail(400, 'La venta está cerrada'); },
   },
-  appointments: {
-    read: SHOP, write: SHOP, date: 't.starts_at', order: 't.starts_at DESC', filters: ['status', 'branch_id'], search: ['c.name', 't.plate', 't.code'],
-    fields: { contact_id: r('contacts', { ...req, fixed: true }), branch_id: r('branches', req), vehicle: s(), plate: s({ upper: true }), km: i(), service: s(req), starts_at: dt(req), status: e(['pendiente', 'confirmado', 'ausente', 'cancelado']), notes: s({ max: 2000 }) },
-    select: 'c.name contact,c.phone,b.name branch,w.id work_order_id', join: 'JOIN contacts c ON c.id=t.contact_id JOIN branches b ON b.id=t.branch_id LEFT JOIN work_orders w ON w.appointment_id=t.id',
-    before(db, u, row, old) { if (old?.status === 'recibido') fail(400, 'El turno ya tiene orden de reparación'); if (!old) Object.assign(row, { code: newCode(), created_at: now() }); },
-  },
-  work_orders: {
-    read: SHOP, write: SHOP, date: 't.created_at', order: 't.id DESC', filters: ['status', 'branch_id', 'contact_id'], search: ['c.name', 't.plate', 't.vehicle'],
-    fields: { appointment_id: r('appointments', { fixed: true }), contact_id: r('contacts', { ...req, fixed: true }), branch_id: r('branches', req), vehicle: s(req), plate: s({ upper: true }), km: i(), complaint: s({ ...req, max: 4000 }), diagnosis: s({ max: 4000 }), technician: s(), status: e(['recibido', 'en_proceso', 'espera_repuestos', 'listo', 'entregado']), currency: e(CUR), promised_at: dt() },
-    select: 'c.name contact,c.phone,b.name branch,COALESCE((SELECT ROUND(SUM(qty*unit_price),2) FROM work_order_items x WHERE x.work_order_id=t.id),0) total', join: 'JOIN contacts c ON c.id=t.contact_id JOIN branches b ON b.id=t.branch_id',
-    before(db, u, row, old) {
-      if (old?.status === 'entregado') fail(400, 'La orden está cerrada');
-      if (!old) row.created_at = now();
-      if (row.status === 'entregado') row.closed_at = now();
-    },
-    after(db, u, id, old, row) {
-      if (!old && row.appointment_id) db.run(`UPDATE appointments SET status='recibido' WHERE id=?`, row.appointment_id);
-      if (row.status === 'entregado') newSurvey(db, 'postventa', db.get('SELECT contact_id FROM work_orders WHERE id=?', id).contact_id, { work_order_id: id });
-    },
-  },
   surveys: {
-    read: [...LEADERS, 'postventa'], write: [], noCreate: true, noUpdate: true, date: 't.created_at', order: 't.id DESC', filters: ['kind'], fields: {},
-    scope: (u) => u.role === 'supervisor' ? `t.sale_id IN (SELECT id FROM sales WHERE branch_id=${Number(u.branch_id) || 0})` : u.role === 'postventa' ? `t.kind='postventa'` : '1=1',
+    read: LEADERS, write: [], noCreate: true, noUpdate: true, date: 't.created_at', order: 't.id DESC', filters: ['kind'], fields: {},
+    scope: (u) => u.role === 'supervisor' ? `t.sale_id IN (SELECT id FROM sales WHERE branch_id=${Number(u.branch_id) || 0})` : '1=1',
     select: 'c.name contact,c.phone', join: 'JOIN contacts c ON c.id=t.contact_id',
-  },
-  claims: {
-    read: [...SHOP, 'administracion'], write: [...SHOP, 'administracion'], date: 't.created_at', order: 't.id DESC', filters: ['status', 'priority', 'contact_id'], search: ['c.name', 't.subject'],
-    fields: { contact_id: r('contacts', { ...req, fixed: true }), subject: s(req), description: s({ max: 4000 }), priority: e(['baja', 'media', 'alta']), status: e(['abierto', 'en_gestion', 'resuelto']), resolution: s({ max: 4000 }) },
-    select: 'c.name contact,c.phone,u.name user', join: 'JOIN contacts c ON c.id=t.contact_id LEFT JOIN users u ON u.id=t.user_id',
-    before(db, u, row, old) {
-      if (!old) Object.assign(row, { created_at: now(), user_id: u.id });
-      if (row.status === 'resuelto' && !(row.resolution ?? old?.resolution)) fail(400, 'Contá cómo se resolvió');
-      if (row.status) row.resolved_at = row.status === 'resuelto' ? now() : null;
-    },
   },
 };
 
-export const newCode = () => token(6).replace(/[^A-Za-z0-9]/g, 'X').toUpperCase();
 export const newSurvey = (db, kind, contact_id, extra) => db.insert('surveys', { token: token(18), kind, contact_id, created_at: now(), ...extra });
 
 const clean = {

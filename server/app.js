@@ -3,10 +3,12 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { now, today } from './db.js';
 import { setupAuth, HttpError, fail, sha, token, limiter } from './auth.js';
-import { R, LEAD_STATUS, can, getRow, listRows, saveRow, removeRow, audit, newSurvey, newCode } from './resources.js';
-import { intake, logActivity, waNumber, upsertContact, normPhone } from './leads.js';
+import { R, LEAD_STATUS, can, getRow, listRows, saveRow, removeRow, audit, newSurvey } from './resources.js';
+import { intake, logActivity, notifyBoss } from './leads.js';
 import { sendWhatsApp, sendMail, waEnabled, mailEnabled, emit } from './messaging.js';
-import { report, dashboard, audience } from './reports.js';
+import { folder, folderPatch, ITEMS } from './folder.js';
+import { parseStock, syncStock } from './stock.js';
+import { report, dashboard } from './reports.js';
 
 const PUBLIC = fileURLToPath(new URL('../public', import.meta.url));
 const allow = (u, ...roles) => roles.includes(u.role) || fail(403, 'No tenés permiso');
@@ -31,13 +33,19 @@ export function createApp(db) {
     next();
   });
   app.use(express.json({ limit: '2mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
+  const xlsx = express.raw({ type: ['application/octet-stream', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'], limit: '10mb' });
   app.get('/health', (_req, res) => { db.get('SELECT 1'); res.json({ ok: true }); });
 
   // ---------- Integraciones ----------
   app.post('/integrations/leads', (req, res) => {
-    const key = db.get('SELECT * FROM api_keys WHERE key_hash=? AND active=1', sha(String(req.headers['x-api-key'] || ''))) || fail(401, 'API key inválida');
+    const key = db.get('SELECT * FROM api_keys WHERE key_hash=? AND active=1 AND scope=?', sha(String(req.headers['x-api-key'] || '')), 'leads') || fail(401, 'API key inválida');
     const r = intake(db, { ...req.body, source: req.body?.source ?? key.source_id });
     res.status(r.duplicate ? 200 : 201).json(r);
+  });
+  // Actualización automática del stock: recibe el .xlsx tal como llega por mail.
+  app.post('/integrations/stock', xlsx, async (req, res) => {
+    db.get('SELECT 1 FROM api_keys WHERE key_hash=? AND active=1 AND scope=?', sha(String(req.headers['x-api-key'] || '')), 'stock') || fail(401, 'API key inválida');
+    res.json(syncStock(db, await parseStock(req.body), { apply: true, filename: String(req.query.name || 'automático') }));
   });
   app.get('/integrations/whatsapp', (req, res) => {
     const v = process.env.WHATSAPP_VERIFY_TOKEN;
@@ -69,28 +77,6 @@ export function createApp(db) {
   // ---------- Público: turnero, encuestas y catálogo ----------
   const pub = limiter(60, 60 * 60e3);
   const throttle = (req) => { if (pub.blocked(req.ip)) fail(429, 'Demasiados pedidos. Probá más tarde'); pub.hit(req.ip); };
-  const HOURS = [8, 9, 10, 11, 12, 13, 14, 15, 16];
-  const slots = (branch, date) => {
-    if (!/^\d{4}-\d\d-\d\d$/.test(date || '') || Number.isNaN(Date.parse(date)) || date <= today() || date > today(60) || [0, 6].includes(new Date(`${date}T12:00Z`).getUTCDay())) return [];
-    const cap = Number(db.setting('slot_capacity')) || 0;
-    const used = Object.fromEntries(db.all(`SELECT substr(starts_at,1,13) h,COUNT(*) n FROM appointments WHERE branch_id=? AND starts_at LIKE ? AND status<>'cancelado' GROUP BY 1`, branch, `${date}%`).map((x) => [x.h, x.n]));
-    return HOURS.map((h) => `${date}T${String(h).padStart(2, '0')}`).filter((h) => (used[h] || 0) < cap).map((h) => `${h}:00`);
-  };
-  app.get('/public/branches', (_req, res) => res.json(db.all('SELECT id,name,address FROM branches WHERE active=1 AND has_workshop=1 ORDER BY name')));
-  app.get('/public/slots', (req, res) => res.json(slots(Number(req.query.branch) || 0, req.query.date)));
-  app.post('/public/appointments', (req, res) => {
-    throttle(req);
-    const b = req.body || {}, cut = (v, n = 200) => String(v ?? '').trim().slice(0, n) || null;
-    const out = db.tx(() => {
-      const br = db.get('SELECT id FROM branches WHERE id=? AND active=1 AND has_workshop=1', Number(b.branch_id) || 0) || fail(400, 'Elegí una sucursal');
-      if (!cut(b.name) || !normPhone(b.phone) || !cut(b.service)) fail(400, 'Completá nombre, teléfono y servicio');
-      if (!slots(br.id, String(b.starts_at || '').slice(0, 10)).includes(b.starts_at)) fail(409, 'Ese horario ya no está disponible');
-      const code = newCode();
-      db.insert('appointments', { code, contact_id: upsertContact(db, b, null), branch_id: br.id, vehicle: cut(b.vehicle), plate: cut(b.plate, 20)?.toUpperCase(), service: cut(b.service), notes: cut(b.notes, 1000), starts_at: b.starts_at, created_at: now() });
-      return { code, starts_at: b.starts_at };
-    });
-    res.status(201).json(out);
-  });
   const survey = (t) => db.get('SELECT s.*,c.name contact FROM surveys s JOIN contacts c ON c.id=s.contact_id WHERE token=?', String(t)) || fail(404, 'Encuesta inexistente');
   app.get('/public/surveys/:token', (req, res) => { const s = survey(req.params.token); res.json({ kind: s.kind, name: s.contact.split(' ')[0], answered: !!s.answered_at }); });
   app.post('/public/surveys/:token', (req, res) => {
@@ -102,12 +88,11 @@ export function createApp(db) {
       if (s.answered_at) fail(409, 'La encuesta ya fue respondida');
       const comment = String(req.body.comment || '').trim().slice(0, 2000) || null;
       db.update('surveys', s.id, { score, comment, answered_at: now() });
-      if (score <= 6) db.insert('claims', { contact_id: s.contact_id, survey_id: s.id, subject: `Encuesta de ${s.kind} con puntaje ${score}`, description: comment, priority: score <= 3 ? 'alta' : 'media', created_at: now() });
+      if (score <= 6 && s.sale_id) notifyBoss(db, db.get('SELECT l.id,l.branch_id FROM sales x JOIN leads l ON l.id=x.lead_id WHERE x.id=?', s.sale_id), `Encuesta con puntaje ${score}: contactar al cliente`);
     });
     res.json({ ok: true });
   });
   app.get('/public/stock.json', (_req, res) => res.set('Access-Control-Allow-Origin', '*').json(db.all(`SELECT t.id,t.condition,COALESCE(m.name,t.description) model,m.version,t.description,t.year,t.color,t.km,t.price,t.currency,b.name branch FROM vehicles t LEFT JOIN models m ON m.id=t.model_id LEFT JOIN branches b ON b.id=t.branch_id WHERE t.published=1 AND t.status='disponible' ORDER BY t.id DESC`)));
-  app.get('/turnos', (_req, res) => res.sendFile('turnos.html', { root: PUBLIC }));
   app.get('/encuesta/:token', (_req, res) => res.sendFile('encuesta.html', { root: PUBLIC }));
   app.use(express.static(PUBLIC));
 
@@ -121,19 +106,14 @@ export function createApp(db) {
     const u = req.user;
     const users = u.role === 'vendedor' ? [{ id: u.id, name: u.name, role: u.role, branch_id: u.branch_id, active: 1 }]
       : db.all(`SELECT id,name,role,branch_id,active FROM users WHERE ${u.role === 'supervisor' ? `branch_id=${Number(u.branch_id) || 0}` : '1=1'} ORDER BY name`);
-    res.json({ branches: act('branches'), sources: act('sources'), loss_reasons: act('loss_reasons'), models: act('models'), templates: act('templates'), users, lead_status: LEAD_STATUS, whatsapp: waEnabled(), mail: mailEnabled(), company: db.setting('company') });
+    res.json({ branches: act('branches'), sources: act('sources'), loss_reasons: act('loss_reasons'), models: act('models'), templates: act('templates'), users, lead_status: LEAD_STATUS, whatsapp: waEnabled(), mail: mailEnabled(), last_stock: db.get('SELECT filename,created_at,total FROM stock_imports ORDER BY id DESC LIMIT 1') || null, company: db.setting('company') });
   });
   api.get('/dashboard', (req, res) => res.json(dashboard(db, req.user)));
   api.get('/reports', (req, res) => res.json(report(db, req.user, req.query)));
-  api.get('/audience', (req, res) => {
-    const rows = audience(db, req.user, req.query);
-    if (req.query.format === 'csv') { audit(db, req.user, 'exportar', 'audience', null, { n: rows.length }); return sendCsv(res, 'audiencia', rows); }
-    res.json(rows);
-  });
   api.get('/settings', (req, res) => { allow(req.user, 'admin'); res.json(Object.fromEntries(db.all('SELECT key,value FROM settings').map((x) => [x.key, x.value]))); });
   api.put('/settings', (req, res) => {
     allow(req.user, 'admin');
-    const num = { sla_minutes: [1, 10080], max_discount_pct: [0, 100], slot_capacity: [0, 100] };
+    const num = { sla_minutes: [1, 10080], max_discount_pct: [0, 100] };
     db.tx(() => {
       for (const [k, v] of Object.entries(req.body || {})) {
         if (db.setting(k) === undefined) fail(400, `Ajuste desconocido: ${k}`);
@@ -144,13 +124,13 @@ export function createApp(db) {
     });
     res.json({ ok: true });
   });
-  api.get('/api_keys', (req, res) => { allow(req.user, 'admin'); res.json({ rows: db.all('SELECT k.id,k.name,k.active,k.created_at,s.name source FROM api_keys k LEFT JOIN sources s ON s.id=k.source_id ORDER BY k.id DESC') }); });
+  api.get('/api_keys', (req, res) => { allow(req.user, 'admin'); res.json({ rows: db.all('SELECT k.id,k.name,k.active,k.scope,k.created_at,s.name source FROM api_keys k LEFT JOIN sources s ON s.id=k.source_id ORDER BY k.id DESC') }); });
   api.post('/api_keys', (req, res) => {
     allow(req.user, 'admin');
     const name = String(req.body?.name || '').trim() || fail(400, 'Falta el nombre'), key = `gj_${token()}`;
     const src = Number(req.body.source_id) || null;
     if (src && !db.get('SELECT 1 FROM sources WHERE id=?', src)) fail(400, 'Origen inexistente');
-    const id = db.insert('api_keys', { name, key_hash: sha(key), source_id: src, created_at: now() });
+    const id = db.insert('api_keys', { scope: req.body.scope === 'stock' ? 'stock' : 'leads', name, key_hash: sha(key), source_id: src, created_at: now() });
     audit(db, req.user, 'crear', 'api_keys', id);
     res.status(201).json({ id, key });
   });
@@ -226,25 +206,38 @@ export function createApp(db) {
   });
   api.post('/leads/:id/assist', (req, res) => {
     const l = getRow(db, req.user, 'leads', req.params.id), why = String(req.body?.body || '').trim().slice(0, 300) || fail(400, 'Contá qué necesitás');
-    const boss = db.get(`SELECT id,name FROM users WHERE active=1 AND id<>? AND ((role='supervisor' AND branch_id=?) OR role='gerente') ORDER BY role='supervisor' DESC,id LIMIT 1`, req.user.id, l.branch_id) || fail(400, 'No hay supervisor ni gerente activo');
-    db.tx(() => {
-      db.insert('tasks', { lead_id: l.id, user_id: boss.id, kind: 'otro', title: `Asistencia para ${req.user.name}: ${why}`, due_at: now().slice(0, 16), created_at: now() });
+    const boss = db.tx(() => {
+      const boss = notifyBoss(db, l, `Asistencia para ${req.user.name}: ${why}`, req.user.id) || fail(400, 'No hay supervisor ni gerente activo');
       logActivity(db, l.id, req.user.id, 'sistema', `Pidió asistencia a ${boss.name}: ${why}`);
+      return boss;
     });
     res.status(201).json({ to: boss.name });
   });
   // Documentos: se guardan en la base para que el backup los incluya. El tipo se valida por contenido.
   const sniff = (b) => (b.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/jpeg' : b.subarray(0, 8).toString('latin1') === '\x89PNG\r\n\x1a\n' ? 'image/png' : null);
-  api.post('/leads/:id/documents', express.raw({ type: 'application/octet-stream', limit: '10mb' }), (req, res) => {
-    const l = getRow(db, req.user, 'leads', req.params.id), name = String(req.query.name || '').replace(/[\x00-\x1f/\\]/g, '').slice(0, 150) || fail(400, 'Falta el nombre');
+  const rawFile = express.raw({ type: 'application/octet-stream', limit: '10mb' });
+  const fileOf = (req) => {
+    const name = String(req.query.name || '').replace(/[\x00-\x1f/\\]/g, '').slice(0, 150) || fail(400, 'Falta el nombre');
     const mime = (Buffer.isBuffer(req.body) && sniff(req.body)) || fail(400, 'Solo se aceptan PDF, JPG o PNG');
-    const id = db.insert('documents', { lead_id: l.id, name, mime, size: req.body.length, data: req.body, user_id: req.user.id, created_at: now() });
+    return { name, mime, size: req.body.length, data: req.body };
+  };
+  api.post('/leads/:id/documents', rawFile, (req, res) => {
+    const l = getRow(db, req.user, 'leads', req.params.id), file = fileOf(req), { name } = file;
+    const id = db.insert('documents', { lead_id: l.id, ...file, user_id: req.user.id, created_at: now() });
     logActivity(db, l.id, req.user.id, 'sistema', `Documento adjuntado: ${name}`); audit(db, req.user, 'crear', 'documents', id, { lead_id: l.id, name });
     res.status(201).json({ id });
   });
   const docFor = (req) => { const l = getRow(db, req.user, 'leads', req.params.id); return db.get('SELECT * FROM documents WHERE id=? AND lead_id=?', Number(req.params.doc) || 0, l.id) || fail(404, 'No encontrado'); };
   api.get('/leads/:id/documents/:doc', (req, res) => { const d = docFor(req); audit(db, req.user, 'descargar', 'documents', d.id); res.type(d.mime).attachment(d.name).send(Buffer.from(d.data)); });
   api.delete('/leads/:id/documents/:doc', (req, res) => { allow(req.user, 'admin', 'gerente', 'supervisor'); const d = docFor(req); db.run('DELETE FROM documents WHERE id=?', d.id); audit(db, req.user, 'borrar', 'documents', d.id, { lead_id: d.lead_id, name: d.name }); res.json({ ok: true }); });
+
+  // Planilla diaria: primero muestra los cambios, después se aplican.
+  api.post('/stock/import', rawFile, async (req, res) => {
+    allow(req.user, 'admin', 'gerente', 'administracion');
+    const apply = req.query.apply === '1', out = syncStock(db, await parseStock(req.body), { apply, confirm: req.query.confirm === '1', user: req.user, filename: String(req.query.name || '') });
+    if (apply) audit(db, req.user, 'importar', 'vehicles', null, { created: out.created, updated: out.updated, removed: out.removed });
+    res.json(out);
+  });
 
   // Usado tasado -> stock
   api.post('/appraisals/:id/stock', (req, res) => {
@@ -273,7 +266,8 @@ export function createApp(db) {
       if (q.vehicle_id ? q.vehicle_id !== v.id : q.model_id !== v.model_id || v.condition === 'usado') fail(400, 'La unidad no corresponde al presupuesto');
       if (q.appraisal_id && db.get('SELECT status FROM appraisals WHERE id=?', q.appraisal_id).status !== 'tasado') fail(400, 'La tasación del usado cambió; rehacé el presupuesto');
       const sid = db.insert('sales', { lead_id: l.id, contact_id: l.contact_id, user_id: l.user_id, branch_id: l.branch_id, vehicle_id: v.id, quote_id: q.id, currency: q.currency, price: q.price, trade_in: q.trade_in, created_at: now() });
-      ['Boleto y seña', 'Documentación', ...(q.installments ? ['Aprobación de crédito'] : []), ...(q.appraisal_id ? ['Recepción del usado'] : []), 'Facturación', 'Patentamiento', 'Preparación de unidad', ...(q.extras ? ['Accesorios'] : [])]
+      db.insert('sale_folders', { sale_id: sid, sale_type: q.installments ? 'financiado' : ['plan', 'flota'].includes(l.business_type) ? l.business_type : 'contado' });
+      [...(q.installments ? ['Aprobación de crédito'] : []), ...(q.appraisal_id ? ['Recepción del usado'] : []), 'Facturación', 'Patentamiento', 'Preparación de unidad', ...(q.extras ? ['Accesorios'] : [])]
         .forEach((name, position) => db.insert('sale_steps', { sale_id: sid, name, position }));
       db.update('vehicles', v.id, { status: 'reservado' });
       if (q.appraisal_id) db.update('appraisals', q.appraisal_id, { status: 'tomado' });
@@ -294,11 +288,49 @@ export function createApp(db) {
   };
   api.get('/sales/:id/full', (req, res) => {
     const sale = getRow(db, req.user, 'sales', req.params.id);
-    res.json({ sale, steps: db.all('SELECT s.*,u.name user FROM sale_steps s LEFT JOIN users u ON u.id=s.done_by WHERE sale_id=? ORDER BY position', sale.id),
+    res.json({ sale, folder: folder(db, sale.id), steps: db.all('SELECT s.*,u.name user FROM sale_steps s LEFT JOIN users u ON u.id=s.done_by WHERE sale_id=? ORDER BY position', sale.id),
       payments: db.all('SELECT p.*,u.name user FROM payments p LEFT JOIN users u ON u.id=p.user_id WHERE sale_id=? ORDER BY p.id', sale.id), survey: db.get('SELECT token,score FROM surveys WHERE sale_id=?', sale.id) || null });
   });
+
+  // Carpeta comercial: la arma el vendedor, la aprueba o devuelve Administración.
+  const openFolder = (req) => {
+    const s = getRow(db, req.user, 'sales', req.params.id), f = folder(db, s.id);
+    if (s.status !== 'activa' || !f) fail(400, 'La venta está cerrada');
+    if (!['borrador', 'devuelta'].includes(f.status)) fail(400, 'La carpeta ya fue presentada');
+    return { s, f };
+  };
+  const setFolder = (id, row) => { const k = Object.keys(row); if (k.length) db.run(`UPDATE sale_folders SET ${k.map((x) => `${x}=?`)} WHERE sale_id=?`, ...k.map((x) => row[x]), id); };
+  api.patch('/sales/:id/folder', (req, res) => { const { s } = openFolder(req), row = folderPatch(req.body || {}); setFolder(s.id, row); audit(db, req.user, 'editar', 'carpeta', s.id, row); res.json(folder(db, s.id)); });
+  api.post('/sales/:id/folder/docs/:item', rawFile, (req, res) => {
+    const { s } = openFolder(req), item = ITEMS.find((i) => i.key === req.params.item && i.doc) || fail(404, 'No encontrado'), d = fileOf(req);
+    const id = db.insert('folder_docs', { sale_id: s.id, item: item.key, ...d, user_id: req.user.id, created_at: now() });
+    audit(db, req.user, 'crear', 'folder_docs', id, { sale_id: s.id, item: item.key, name: d.name });
+    res.status(201).json({ id });
+  });
+  const folderDoc = (req, s) => db.get('SELECT * FROM folder_docs WHERE id=? AND sale_id=?', Number(req.params.doc) || 0, s.id) || fail(404, 'No encontrado');
+  api.get('/sales/:id/folder/docs/:doc', (req, res) => { const d = folderDoc(req, getRow(db, req.user, 'sales', req.params.id)); audit(db, req.user, 'descargar', 'folder_docs', d.id); res.type(d.mime).attachment(d.name).send(Buffer.from(d.data)); });
+  api.delete('/sales/:id/folder/docs/:doc', (req, res) => { const { s } = openFolder(req), d = folderDoc(req, s); db.run('DELETE FROM folder_docs WHERE id=?', d.id); audit(db, req.user, 'borrar', 'folder_docs', d.id, { sale_id: s.id, name: d.name }); res.json({ ok: true }); });
+  api.post('/sales/:id/folder/submit', (req, res) => {
+    const { s, f } = openFolder(req);
+    if (!f.complete) fail(400, `Carpeta incompleta: ${f.items.filter((i) => i.missing.length).map((i) => i.name.split(/[:(,]/)[0].trim()).join('; ')}`);
+    db.tx(() => { setFolder(s.id, { status: 'presentada', submitted_at: now(), return_reason: null }); logActivity(db, s.lead_id, req.user.id, 'sistema', 'Carpeta presentada a Administración'); audit(db, req.user, 'presentar', 'carpeta', s.id); });
+    res.json({ ok: true });
+  });
+  api.post('/sales/:id/folder/review', (req, res) => {
+    const s = saleFor(req), f = folder(db, s.id), ok = req.body?.approve === true, reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (ok ? f.status !== 'presentada' : !['presentada', 'aprobada'].includes(f.status)) fail(400, 'La carpeta no está para revisar');
+    if (!ok && !reason) fail(400, 'Indicá qué falta corregir');
+    db.tx(() => {
+      setFolder(s.id, { status: ok ? 'aprobada' : 'devuelta', reviewed_at: now(), reviewed_by: req.user.id, return_reason: ok ? null : reason });
+      if (!ok && s.user_id) db.insert('tasks', { lead_id: s.lead_id, user_id: s.user_id, kind: 'otro', title: `Corregir carpeta de la venta #${s.id}: ${reason}`.slice(0, 500), due_at: now().slice(0, 16), created_at: now() });
+      logActivity(db, s.lead_id, req.user.id, 'sistema', ok ? 'Carpeta aprobada' : `Carpeta devuelta: ${reason}`); audit(db, req.user, ok ? 'aprobar' : 'devolver', 'carpeta', s.id, { reason });
+    });
+    res.json({ ok: true });
+  });
+  const needFolder = (s) => { if (s.folder !== 'aprobada') fail(400, 'Primero hay que aprobar la carpeta comercial'); };
   api.post('/sales/:id/steps/:step', (req, res) => {
     const s = saleFor(req), done = !!req.body?.done;
+    needFolder(s);
     const st = db.get('SELECT * FROM sale_steps WHERE id=? AND sale_id=?', Number(req.params.step) || 0, s.id) || fail(404, 'No encontrado');
     db.update('sale_steps', st.id, { done_at: done ? now() : null, done_by: done ? req.user.id : null });
     audit(db, req.user, done ? 'completar' : 'reabrir', 'sale_steps', st.id, { sale_id: s.id, name: st.name });
@@ -332,6 +364,7 @@ export function createApp(db) {
   api.post('/sales/:id/deliver', (req, res) => {
     db.tx(() => {
       const s = saleFor(req);
+      needFolder(s);
       if (s.stage) fail(400, `Falta completar: ${s.stage}`);
       if (Math.abs(s.balance) > 0.01) fail(400, `Hay un saldo de ${s.currency} ${s.balance}`);
       db.update('sales', s.id, { status: 'entregada', delivered_at: now() });
@@ -362,20 +395,10 @@ export function createApp(db) {
     res.json({ ok: true });
   });
 
-  // Taller
-  const openOrder = (req) => { if (!can(req.user, 'work_orders', 'write')) fail(403, 'No tenés permiso'); const w = getRow(db, req.user, 'work_orders', req.params.id); if (w.status === 'entregado') fail(400, 'La orden está cerrada'); return w; };
-  api.get('/work_orders/:id/full', (req, res) => { const order = getRow(db, req.user, 'work_orders', req.params.id); res.json({ order, items: db.all('SELECT * FROM work_order_items WHERE work_order_id=? ORDER BY id', order.id), survey: db.get('SELECT token,score FROM surveys WHERE work_order_id=?', order.id) || null }); });
-  api.post('/work_orders/:id/items', (req, res) => {
-    const w = openOrder(req), b = req.body || {}, qty = Number(b.qty), unit_price = Number(b.unit_price), description = String(b.description || '').trim().slice(0, 300);
-    if (!['mano_obra', 'repuesto'].includes(b.kind) || !description || !(qty > 0 && qty < 1e6) || !(unit_price >= 0 && unit_price < 1e12)) fail(400, 'Completá tipo, descripción, cantidad y precio');
-    res.status(201).json({ id: db.insert('work_order_items', { work_order_id: w.id, kind: b.kind, description, qty, unit_price }) });
-  });
-  api.delete('/work_orders/:id/items/:item', (req, res) => { const w = openOrder(req); db.run('DELETE FROM work_order_items WHERE id=? AND work_order_id=?', Number(req.params.item) || 0, w.id); res.json({ ok: true }); });
-
   // Ficha 360: cada bloque respeta los permisos del usuario
   api.get('/contacts/:id/full', (req, res) => {
     const u = req.user, contact = getRow(db, u, 'contacts', req.params.id), out = { contact };
-    for (const t of ['leads', 'sales', 'work_orders', 'claims']) if (can(u, t)) out[t] = listRows(db, u, t, { contact_id: contact.id }).rows;
+    for (const t of ['leads', 'sales']) if (can(u, t)) out[t] = listRows(db, u, t, { contact_id: contact.id }).rows;
     res.json(out);
   });
 

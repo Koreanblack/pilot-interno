@@ -63,7 +63,7 @@ export function firstContactTask(db, leadId, userId) {
   db.insert('tasks', { lead_id: leadId, user_id: userId, kind: 'llamada', title: 'Primer contacto', due_at: now(min * 60e3).slice(0, 16), created_at: now() });
 }
 
-const lookup = (db, table, v) => {
+export const lookup = (db, table, v) => {
   if (!v) return null;
   // Las planillas de campañas traen «BYD BYD DOLPHIN MINI»: se ignora la marca repetida.
   if (table === 'models') {
@@ -106,4 +106,11 @@ export function intake(db, input, { user = null, manual = false, rules = true } 
     if (rules) emit(db, 'lead_creado', id);
     return { id, duplicate: false };
   });
+}
+
+/** Avisa al supervisor de la sucursal o, si no hay, a un gerente. */
+export function notifyBoss(db, lead, title, exceptId = 0) {
+  const boss = db.get(`SELECT id,name FROM users WHERE active=1 AND id<>? AND ((role='supervisor' AND branch_id=?) OR role='gerente') ORDER BY role='supervisor' DESC,id LIMIT 1`, exceptId, lead.branch_id);
+  if (boss) db.insert('tasks', { lead_id: lead.id, user_id: boss.id, kind: 'otro', title, due_at: now().slice(0, 16), created_at: now() });
+  return boss;
 }

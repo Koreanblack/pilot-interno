@@ -81,6 +81,20 @@ INSERT OR IGNORE INTO sources(name) VALUES ('TikTok'),('Chatbot');
 INSERT INTO models(name) SELECT 'Shark' WHERE NOT EXISTS(SELECT 1 FROM models WHERE name='Shark');
 `;
 
+// V3: se retiran taller, reclamos y marketing. Sus tablas quedan sin uso para no borrar datos.
+const V3 = `
+CREATE TABLE sale_folders(sale_id INTEGER PRIMARY KEY REFERENCES sales(id), status TEXT NOT NULL DEFAULT 'borrador', sale_type TEXT NOT NULL DEFAULT 'contado', mail_sent INTEGER NOT NULL DEFAULT 0, cancel_date TEXT, boleto_signed INTEGER NOT NULL DEFAULT 0, boleto_changed INTEGER NOT NULL DEFAULT 0, co_owner INTEGER NOT NULL DEFAULT 0, reservation_amount REAL, reservation_currency TEXT NOT NULL DEFAULT 'USD', reservation_fx REAL, payments_named INTEGER NOT NULL DEFAULT 0, submitted_at TEXT, reviewed_at TEXT, reviewed_by INTEGER REFERENCES users(id), return_reason TEXT);
+INSERT INTO sale_folders(sale_id) SELECT id FROM sales WHERE status='activa';
+CREATE TABLE folder_docs(id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), item TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, user_id INTEGER REFERENCES users(id), created_at TEXT NOT NULL);
+CREATE INDEX folder_docs_sale ON folder_docs(sale_id);
+ALTER TABLE vehicles ADD COLUMN origin TEXT;
+ALTER TABLE vehicles ADD COLUMN location TEXT;
+ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'leads';
+CREATE TABLE stock_imports(id INTEGER PRIMARY KEY, filename TEXT, user_id INTEGER REFERENCES users(id), total INTEGER, created INTEGER, updated INTEGER, removed INTEGER, created_at TEXT NOT NULL);
+UPDATE users SET active=0 WHERE role='postventa';
+DELETE FROM settings WHERE key='slot_capacity';
+`;
+
 export function openDb(path = process.env.DB_PATH || './data/crm.db') {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const raw = new DatabaseSync(path);
@@ -118,5 +132,6 @@ export function openDb(path = process.env.DB_PATH || './data/crm.db') {
   const { user_version: v } = raw.prepare('PRAGMA user_version').get();
   if (v < 1) db.tx(() => raw.exec(SCHEMA + BASE + 'PRAGMA user_version=1;'));
   if (v < 2) db.tx(() => raw.exec(`${V2}PRAGMA user_version=2;`));
+  if (v < 3) db.tx(() => raw.exec(`${V3}PRAGMA user_version=3;`));
   return db;
 }

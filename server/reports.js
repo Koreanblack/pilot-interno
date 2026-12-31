@@ -50,17 +50,5 @@ export function dashboard(db, u) {
     active: n(`SELECT COUNT(*) n FROM sales t WHERE status='activa' AND ${scopeOf(u, 'sales')}`),
     month: n(`SELECT COUNT(*) n FROM sales t WHERE status<>'anulada' AND created_at LIKE ? AND ${scopeOf(u, 'sales')}`, `${today().slice(0, 7)}%`),
   };
-  if (can(u, 'work_orders')) out.shop = {
-    today: n(`SELECT COUNT(*) n FROM appointments WHERE starts_at LIKE ? AND status<>'cancelado'`, `${today()}%`),
-    open: n(`SELECT COUNT(*) n FROM work_orders WHERE status<>'entregado'`), claims: n(`SELECT COUNT(*) n FROM claims WHERE status<>'resuelto'`),
-  };
   return out;
-}
-
-export function audience(db, u, q) {
-  if (!['admin', 'gerente', 'supervisor'].includes(u.role)) fail(403, 'No tenés permiso');
-  const w = ['c.marketing_opt_out=0', scopeOf(u, 'leads')], a = [];
-  for (const k of ['status', 'model_id', 'source_id', 'loss_reason_id']) if (q[k]) { w.push(`t.${k}=?`); a.push(String(q[k])); }
-  if (Number(q.idle_days) > 0) { w.push('t.updated_at<?'); a.push(now(-Number(q.idle_days) * 864e5)); }
-  return db.all(`SELECT c.id,c.name contact,c.phone,c.email,m.name model,us.name seller,MAX(t.id) lead_id,t.status FROM leads t JOIN contacts c ON c.id=t.contact_id LEFT JOIN models m ON m.id=t.model_id LEFT JOIN users us ON us.id=t.user_id WHERE ${w.join(' AND ')} GROUP BY c.id ORDER BY c.name LIMIT 5000`, ...a);
 }

@@ -5,6 +5,7 @@ import { openDb, now, today } from '../server/db.js';
 import { createApp, toCsv } from '../server/app.js';
 import { hashPassword } from '../server/auth.js';
 import { normPhone } from '../server/leads.js';
+import writeXlsx from 'write-excel-file/node';
 
 const PW = 'clave-de-prueba';
 let db, server, base, ids = {}; const as = {};
@@ -20,11 +21,11 @@ before(async () => {
   db = openDb(':memory:');
   ids.b1 = db.insert('branches', { name: 'Centro' }); ids.b2 = db.insert('branches', { name: 'Norte' });
   const h = hashPassword(PW);
-  for (const [k, role, b] of [['admin', 'admin'], ['ger', 'gerente'], ['sup', 'supervisor', ids.b1], ['v1', 'vendedor', ids.b1], ['v2', 'vendedor', ids.b1], ['v3', 'vendedor', ids.b2], ['adm', 'administracion'], ['post', 'postventa']])
+  for (const [k, role, b] of [['admin', 'admin'], ['ger', 'gerente'], ['sup', 'supervisor', ids.b1], ['v1', 'vendedor', ids.b1], ['v2', 'vendedor', ids.b1], ['v3', 'vendedor', ids.b2], ['adm', 'administracion']])
     ids[k] = db.insert('users', { name: k, email: `${k}@x.test`, password_hash: h, role, branch_id: b, created_at: now() });
   server = createApp(db).listen(0); await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${server.address().port}`;
-  for (const k of ['admin', 'ger', 'sup', 'v1', 'v2', 'v3', 'adm', 'post']) {
+  for (const k of ['admin', 'ger', 'sup', 'v1', 'v2', 'v3', 'adm']) {
     const r = await call(null, 'POST', '/api/login', { email: `${k}@x.test`, password: PW });
     as[k] = r.h.get('set-cookie').split(';')[0];
   }
@@ -55,7 +56,7 @@ test('intake: clave, rotación, deduplicación', async () => {
 test('aislamiento por rol', async () => {
   const { id } = await ok('v1', 'POST', '/api/leads', { name: 'Caro', phone: '1144440003' });
   await no(404, 'v2', 'GET', `/api/leads/${id}/full`); await no(404, 'v3', 'PATCH', `/api/leads/${id}`, { temperature: 'frio' });
-  await no(403, 'post', 'GET', '/api/leads'); await no(403, 'v1', 'PATCH', `/api/leads/${id}`, { user_id: ids.v2 });
+  await no(403, 'adm', 'GET', '/api/leads'); await no(403, 'v1', 'PATCH', `/api/leads/${id}`, { user_id: ids.v2 });
   await no(400, 'v2', 'POST', '/api/tasks', { lead_id: id, kind: 'llamada', title: 'x', due_at: '2030-01-01T10:00' });
   await no(409, 'v2', 'POST', '/api/leads', { name: 'Caro', phone: '1144440003' });
   await no(403, 'sup', 'PATCH', `/api/leads/${id}`, { user_id: ids.v3 }).catch(async () => no(400, 'sup', 'PATCH', `/api/leads/${id}`, { user_id: ids.v3 }));
@@ -85,11 +86,13 @@ test('venta completa: tasación, presupuesto, cobros, entrega y encuesta', async
   await no(400, 'ger', 'POST', `/api/sales/${sale}/cancel`, { reason: 'x' }); await no(400, 'adm', 'POST', `/api/sales/${sale}/deliver`, {});
   await ok('adm', 'POST', `/api/sales/${sale}/payments`, { kind: 'efectivo', amount: 11500, currency: 'USD' });
   const f = await ok('adm', 'GET', `/api/sales/${sale}/full`); assert.equal(f.sale.balance, 0);
+  await approveFolder('v1', sale);
   for (const st of f.steps) await ok('adm', 'POST', `/api/sales/${sale}/steps/${st.id}`, { done: true });
   await ok('adm', 'POST', `/api/sales/${sale}/deliver`, {});
   const { survey } = await ok('adm', 'GET', `/api/sales/${sale}/full`);
   await ok(null, 'POST', `/public/surveys/${survey.token}`, { score: 3, comment: 'Demora' }); await no(409, null, 'POST', `/public/surveys/${survey.token}`, { score: 9 });
-  assert.equal((await ok('post', 'GET', '/api/claims')).rows[0].priority, 'alta');
+  assert.ok((await ok('sup', 'GET', '/api/tasks?open=1')).rows.some((t) => /puntaje 3/.test(t.title)));
+  await no(404, 'admin', 'GET', '/api/claims'); await no(404, 'admin', 'GET', '/api/work_orders');
   assert.equal((await ok('ger', 'GET', '/api/reports')).funnel.at(-1).n, 1);
   await ok('ger', 'POST', `/api/appraisals/${ap.id}/stock`, {}); await no(400, 'ger', 'POST', `/api/appraisals/${ap.id}/stock`, {});
 });
@@ -101,17 +104,42 @@ test('anular una venta libera unidad y lead', async () => {
   await no(403, 'adm', 'POST', `/api/sales/${id}/cancel`, { reason: 'x' }); await ok('ger', 'POST', `/api/sales/${id}/cancel`, { reason: 'Desistió' });
   assert.equal((await ok('v1', 'GET', `/api/leads/${lead}`)).status, 'negociacion'); assert.equal((await ok('adm', 'GET', `/api/vehicles/${car.id}`)).status, 'disponible');
 });
-test('turnero público respeta cupo y taller cierra con encuesta', async () => {
-  let d = 1; while ([0, 6].includes(new Date(`${today(d)}T12:00Z`).getUTCDay())) d++;
-  const [slot] = await ok(null, 'GET', `/public/slots?branch=${ids.b1}&date=${today(d)}`);
-  const b = (n) => ({ name: 'Fede', phone: `114444001${n}`, service: 'Service', branch_id: ids.b1, starts_at: slot });
-  await ok(null, 'POST', '/public/appointments', b(1)); await ok(null, 'POST', '/public/appointments', b(2)); await no(409, null, 'POST', '/public/appointments', b(3));
-  const ap = (await ok('post', 'GET', '/api/appointments')).rows[0];
-  const w = await ok('post', 'POST', '/api/work_orders', { appointment_id: ap.id, contact_id: ap.contact_id, branch_id: ap.branch_id, vehicle: 'Yuan Pro', complaint: 'Service' });
-  await ok('post', 'POST', `/api/work_orders/${w.id}/items`, { kind: 'repuesto', description: 'Filtro', qty: 2, unit_price: 10.5 });
-  assert.equal((await ok('post', 'PATCH', `/api/work_orders/${w.id}`, { status: 'entregado' })).total, 21);
-  await no(400, 'post', 'POST', `/api/work_orders/${w.id}/items`, { kind: 'repuesto', description: 'x', qty: 1, unit_price: 1 });
-  assert.ok((await ok('post', 'GET', `/api/work_orders/${w.id}/full`)).survey.token);
+const PDF = '%PDF-1.4 x';
+const up = async (who, path, body) => { const r = await fetch(`${base}/api/${path}${path.includes('?') ? '&' : '?'}name=a.pdf`, { method: 'POST', headers: { cookie: as[who], 'content-type': 'application/octet-stream' }, body }); return { s: r.status, b: await r.json() }; };
+async function approveFolder(who, sale) {
+  await ok(who, 'PATCH', `/api/sales/${sale}/folder`, { mail_sent: true, payments_named: true, boleto_signed: true, cancel_date: '2030-01-01', reservation_amount: 100 });
+  const { folder } = await ok(who, 'GET', `/api/sales/${sale}/full`);
+  for (const i of folder.items.filter((x) => x.applies && x.doc)) assert.equal((await up(who, `sales/${sale}/folder/docs/${i.key}`, PDF)).s, 201);
+  await ok(who, 'POST', `/api/sales/${sale}/folder/submit`, {}); await ok('adm', 'POST', `/api/sales/${sale}/folder/review`, { approve: true });
+}
+test('carpeta comercial: requisitos condicionales, devolución y aprobación', async () => {
+  const { id: lead } = await ok('v1', 'POST', '/api/leads', { name: 'Juan', phone: '1144440080' });
+  const car = await ok('adm', 'POST', '/api/vehicles', { condition: '0km', model_id: ids.model, vin: 'vin80' }), q = await ok('v1', 'POST', '/api/quotes', { lead_id: lead, vehicle_id: car.id });
+  const { id } = await ok('v1', 'POST', '/api/sales', { quote_id: q.id }), F = `/api/sales/${id}/folder`, full = () => ok('v1', 'GET', `/api/sales/${id}/full`), ap = (f) => f.items.filter((i) => i.applies).map((i) => i.key);
+  let { folder, steps } = await full(); assert.deepEqual(ap(folder), ['mail_venta', 'boleto', 'dni_titular', 'reserva', 'pagos_titular']);
+  await no(400, 'v1', 'POST', `${F}/submit`, {}); await no(400, 'adm', 'POST', `/api/sales/${id}/steps/${steps[0].id}`, { done: true }); await no(404, 'v2', 'PATCH', F, { mail_sent: true });
+  await ok('v1', 'PATCH', F, { sale_type: 'financiado', co_owner: true, boleto_changed: true, mail_sent: true, payments_named: true, boleto_signed: true, cancel_date: '2030-01-01', reservation_amount: 500000, reservation_currency: 'ARS' });
+  folder = (await full()).folder; for (const k of ['anula_reemplaza', 'dni_cotitular', 'credito']) assert.ok(ap(folder).includes(k), k);
+  assert.equal((await up('v1', `sales/${id}/folder/docs/boleto`, '<html>')).s, 400); assert.equal((await up('v2', `sales/${id}/folder/docs/boleto`, PDF)).s, 404);
+  for (const i of folder.items.filter((x) => x.applies && x.doc)) assert.equal((await up('v1', `sales/${id}/folder/docs/${i.key}`, PDF)).s, 201);
+  assert.match((await no(400, 'v1', 'POST', `${F}/submit`, {})).error, /Reserva/); await ok('v1', 'PATCH', F, { reservation_fx: 1000 }); await ok('v1', 'POST', `${F}/submit`, {});
+  await no(400, 'v1', 'PATCH', F, { mail_sent: false }); await no(403, 'v1', 'POST', `${F}/review`, { approve: true }); await no(400, 'adm', 'POST', `${F}/review`, {});
+  await ok('adm', 'POST', `${F}/review`, { reason: 'DNI ilegible' }); assert.ok((await ok('v1', 'GET', '/api/tasks?open=1')).rows.some((t) => /DNI ilegible/.test(t.title)));
+  await ok('v1', 'POST', `${F}/submit`, {}); await ok('adm', 'POST', `${F}/review`, { approve: true }); await ok('adm', 'POST', `/api/sales/${id}/steps/${steps[0].id}`, { done: true });
+});
+test('planilla de stock: vista previa, alta, cambios, bajas y seguridad', async () => {
+  const xl = (rows) => writeXlsx([[{ value: 'STOCK' }], ['Chasis', 'Modelo', 'Color', 'Estado', 'Ubicación', 'Obs'].map((value) => ({ value })), ...rows.map((r) => r.map((value) => (value == null ? null : { value })))]).toBuffer();
+  const base12 = Array.from({ length: 12 }, (_, i) => [`LGXTEST${1000 + i}`, 'BYD YUAN PRO GS', 'Gris', i ? 'Disponible' : 'En tránsito', 'Centro', null]);
+  const f1 = await xl([...base12, [null, 'Subtotal'], ['VIN80', 'Yuan Pro', 'Rojo', 'Disponible', 'Centro']]);
+  const pre = await up('adm', 'stock/import', f1); assert.deepEqual([pre.s, pre.b.created, pre.b.skipped, pre.b.kept, pre.b.ignored], [200, 12, 2, 0, ['Obs']], JSON.stringify(pre.b));
+  assert.equal(db.get(`SELECT COUNT(*) n FROM vehicles WHERE vin LIKE 'LGXTEST%'`).n, 0); assert.equal((await up('v1', 'stock/import', f1)).s, 403); assert.equal((await up('adm', 'stock/import', 'hola')).s, 400);
+  const ap1 = await up('adm', 'stock/import?apply=1', f1); assert.equal(ap1.s, 200, JSON.stringify(ap1.b));
+  const v = db.get(`SELECT * FROM vehicles WHERE vin='LGXTEST1000'`); assert.deepEqual([v.status, v.model_id, v.branch_id], ['en_transito', ids.model, ids.b1]);
+  const { key } = await ok('admin', 'POST', '/api/api_keys', { name: 'mail', scope: 'stock' }), lk = (await ok('admin', 'POST', '/api/api_keys', { name: 'l' })).key;
+  const auto = (k, body) => fetch(`${base}/integrations/stock?name=s.xlsx`, { method: 'POST', headers: { 'x-api-key': k, 'content-type': 'application/octet-stream' }, body });
+  assert.equal((await auto(lk, f1)).status, 401); assert.equal((await auto(key, await xl(base12.slice(0, 3)))).status, 409); assert.equal(db.get(`SELECT COUNT(*) n FROM vehicles WHERE origin='planilla' AND status='baja'`).n, 0);
+  assert.equal((await auto(key, await xl(base12.slice(0, 11)))).status, 200); assert.equal(db.get(`SELECT status FROM vehicles WHERE vin='LGXTEST1011'`).status, 'baja');
+  await no(401, null, 'POST', '/integrations/leads', { name: 'x', phone: '1144440001' }, { 'x-api-key': key });
 });
 test('webhook de WhatsApp: firma e idempotencia', async () => {
   process.env.WHATSAPP_APP_SECRET = 's';
@@ -124,8 +152,8 @@ test('webhook de WhatsApp: firma e idempotencia', async () => {
 test('todos los listados responden y recursos raros no', async () => {
   const { R } = await import('../server/resources.js');
   for (const k of Object.keys(R)) await ok('admin', 'GET', `/api/${k}?q=a&from=2020-01-01&to=2040-01-01`);
-  await ok('admin', 'GET', '/api/leads?format=csv'); await ok('sup', 'GET', '/api/audience?idle_days=1');
-  for (const k of ['admin', 'sup', 'v1', 'adm', 'post']) await ok(k, 'GET', '/api/dashboard');
+  await ok('admin', 'GET', '/api/leads?format=csv');
+  for (const k of ['admin', 'sup', 'v1', 'adm']) await ok(k, 'GET', '/api/dashboard');
   await no(404, 'admin', 'GET', '/api/constructor'); await no(404, 'admin', 'GET', '/api/sessions');
 });
 
@@ -144,9 +172,9 @@ test('calificación, necesidades, asistencia, documentos y reglas', async () => 
   await no(400, 'v1', 'POST', `/api/leads/${id}/qualify`, { quality: 'mala' }); await no(400, 'ger', 'PATCH', `/api/leads/${id}`, { business_type: '0km' });
   await ok('v1', 'PUT', `/api/leads/${id}/needs`, { usage: 'Ciudad', otra: 'x' }); await ok('v1', 'PUT', `/api/leads/${id}/favorite`, { on: true });
   assert.equal((await ok('v1', 'POST', `/api/leads/${id}/assist`, { body: 'Ayuda con el usado' })).to, 'sup');
-  const up = (who, body) => fetch(`${base}/api/leads/${id}/documents?name=dni.pdf`, { method: 'POST', headers: { cookie: as[who], 'content-type': 'application/octet-stream' }, body });
-  assert.equal((await up('v1', '<script>')).status, 400); assert.equal((await up('v2', '%PDF-1.4')).status, 404);
-  const doc = await (await up('v1', '%PDF-1.4 x')).json(); await no(404, 'v2', 'GET', `/api/leads/${id}/documents/${doc.id}`);
+  const upl = (who, body) => fetch(`${base}/api/leads/${id}/documents?name=dni.pdf`, { method: 'POST', headers: { cookie: as[who], 'content-type': 'application/octet-stream' }, body });
+  assert.equal((await upl('v1', '<script>')).status, 400); assert.equal((await upl('v2', '%PDF-1.4')).status, 404);
+  const doc = await (await upl('v1', '%PDF-1.4 x')).json(); await no(404, 'v2', 'GET', `/api/leads/${id}/documents/${doc.id}`);
   assert.match((await call('v1', 'GET', `/api/leads/${id}/documents/${doc.id}`)).h.get('content-disposition'), /attachment/);
   await new Promise((r) => setTimeout(r, 50));
   f = await ok('v1', 'GET', `/api/leads/${id}/full`); assert.ok(f.tasks.some((t) => t.title === 'Segundo llamado')); assert.ok(f.lead.first_contact_at); assert.ok(f.favorite); assert.equal(JSON.parse(f.lead.needs).otra, undefined);
